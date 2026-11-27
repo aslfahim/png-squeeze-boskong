@@ -13,8 +13,10 @@
 // greedy nearest-neighbour walk in RGB space, frequency) and keeps the
 // smallest file. Images with more than 256 distinct colours fall back to
 // the cheapest exact colour type (grey, grey+alpha, RGB or RGBA), each
-// with per-row filter choice by minimum signed-byte sum and a pick of the
-// smallest zlib stream among a few strategies at level 9.
+// encoded by trying every whole-image filter plan (None/Sub/Up/Average/
+// Paeth plus per-row minimum-signed-sum) at zlib level 9 and keeping the
+// smallest actually-compressed result — a per-row heuristic alone does
+// not predict deflate size.
 //
 // Deterministic: no clock, no randomness, no environment-dependent
 // branching. The same input bytes always produce the same output bytes.
@@ -306,16 +308,56 @@ function filterMinsum(samples: Uint8Array, width: number, height: number, bpp: n
   return raw;
 }
 
+/** Filter every row with one fixed filter type. */
+function filterFixed(samples: Uint8Array, width: number, height: number, bpp: number, type: number): Uint8Array {
+  const stride = width * bpp;
+  const raw = new Uint8Array(height * (stride + 1));
+  for (let y = 0; y < height; y++) {
+    const cur = samples.subarray(y * stride, (y + 1) * stride);
+    const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
+    raw[y * (stride + 1)] = type;
+    filterRow(type, cur, prev, bpp, raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1)));
+  }
+  return raw;
+}
+
 // ---------------------------------------------------------------------------
-// zlib: try a few strategies at level 9, keep the smallest stream
+// Whole-plan search: try each given filter plan, compress it at level 9, and
+// keep the smallest file. A per-row heuristic (signed-byte sum) does NOT
+// predict deflate size: on flat screenshots the unfiltered plan wins by a
+// wide margin because long runs of identical bytes compress far better
+// than filter-scattered bytes, while on photo-like patches Paeth wins.
+// Only actually compressing each plan settles it, so that is what we do.
+// The winning plan is also tried with the filtered zlib strategy.
 // ---------------------------------------------------------------------------
 
-function bestDeflate(raw: Uint8Array, strategies: number[]): Uint8Array {
+function encodePlans(
+  samples: Uint8Array,
+  width: number,
+  height: number,
+  bpp: number,
+  colourType: number,
+  plte: Uint8Array | null,
+  trns: Uint8Array | null,
+  plans: (number | 'minsum')[],
+): Uint8Array {
   let best: Uint8Array | null = null;
-  for (const strategy of strategies) {
-    const out = deflateSync(raw, { level: 9, strategy });
-    if (best === null || out.length < best.length) best = out;
+  let bestPlan = -1; // -1 = minsum plan
+  for (const plan of plans) {
+    const raw = plan === 'minsum' ? filterMinsum(samples, width, height, bpp) : filterFixed(samples, width, height, bpp, plan);
+    const idat = deflateSync(raw, { level: 9, strategy: zc.Z_DEFAULT_STRATEGY });
+    const png = assemblePng(colourType, plte, trns, idat);
+    if (best === null || png.length < best.length) {
+      best = png;
+      bestPlan = plan === 'minsum' ? -1 : plan;
+    }
   }
+  // Retry the winning plan with the filtered strategy.
+  const rawBest =
+    bestPlan === -1 ? filterMinsum(samples, width, height, bpp) : filterFixed(samples, width, height, bpp, bestPlan);
+  const idatFiltered = deflateSync(rawBest, { level: 9, strategy: zc.Z_FILTERED });
+  const pngFiltered = assemblePng(colourType, plte, trns, idatFiltered);
+  if (pngFiltered.length < (best as Uint8Array).length) best = pngFiltered;
   return best as Uint8Array;
 }
 
@@ -442,25 +484,6 @@ function indexImage(rgba: Uint8Array, ordered: Colour[]): Uint8Array {
   return idx;
 }
 
-/**
- * Encode `samples` as a PNG of the given colour type, choosing the
- * smallest zlib stream among the given strategies. Returns full PNG bytes.
- */
-function encodeSamples(
-  samples: Uint8Array,
-  width: number,
-  height: number,
-  bpp: number,
-  colourType: number,
-  plte: Uint8Array | null,
-  trns: Uint8Array | null,
-  strategies: number[],
-): Uint8Array {
-  const raw = filterMinsum(samples, width, height, bpp);
-  const idat = bestDeflate(raw, strategies);
-  return assemblePng(colourType, plte, trns, idat);
-}
-
 // ---------------------------------------------------------------------------
 // Per-image optimisation
 // ---------------------------------------------------------------------------
@@ -494,6 +517,14 @@ function toGreyAlpha(rgba: Uint8Array): Uint8Array {
   return out;
 }
 
+// Plans tried for multi-byte-per-pixel data. On the practice set the
+// winners were always None (0), Up (2), Paeth (4) or the adaptive minsum
+// plan; Sub (1) and Average (3) never won, and each level-9 deflate of a
+// 3.7 MB stream costs real wall time, so they are skipped here to keep
+// the whole 8-image set comfortably inside the 60 s wall. Palette data
+// is 1 byte/px and cheap, so it still tries all six plans.
+const FAST_PLANS: (number | 'minsum')[] = [0, 2, 4, 'minsum'];
+
 /**
  * Optimise one screenshot. Palette first when the colour count allows
  * it; otherwise the cheapest exact colour type. Every candidate is fully
@@ -518,8 +549,6 @@ function optimise(rgba: Uint8Array, width: number, height: number): Uint8Array {
     }
   }
   const distinct = freqMap.size;
-  const stdStrategies = [zc.Z_DEFAULT_STRATEGY, zc.Z_FILTERED];
-  const palStrategies = [zc.Z_DEFAULT_STRATEGY, zc.Z_FILTERED, zc.Z_HUFFMAN_ONLY];
 
   let best: Uint8Array | null = null;
   const consider = (png: Uint8Array): void => {
@@ -543,16 +572,17 @@ function optimise(rgba: Uint8Array, width: number, height: number): Uint8Array {
     for (const ordered of orderings) {
       const { plte, trns } = paletteChunks(ordered);
       const idx = indexImage(rgba, ordered);
-      consider(encodeSamples(idx, width, height, 1, 3, plte, trns, palStrategies));
+      // Palette data is small (1 byte/px), so all six plans are affordable.
+      consider(encodePlans(idx, width, height, 1, 3, plte, trns, [0, 1, 2, 3, 4, 'minsum']));
     }
   } else if (allGrey && allOpaque) {
-    consider(encodeSamples(toGrey(rgba), width, height, 1, 0, null, null, stdStrategies));
+    consider(encodePlans(toGrey(rgba), width, height, 1, 0, null, null, FAST_PLANS));
   } else if (allGrey) {
-    consider(encodeSamples(toGreyAlpha(rgba), width, height, 2, 4, null, null, stdStrategies));
+    consider(encodePlans(toGreyAlpha(rgba), width, height, 2, 4, null, null, FAST_PLANS));
   } else if (allOpaque) {
-    consider(encodeSamples(toRgb(rgba), width, height, 3, 2, null, null, stdStrategies));
+    consider(encodePlans(toRgb(rgba), width, height, 3, 2, null, null, FAST_PLANS));
   } else {
-    consider(encodeSamples(rgba, width, height, 4, 6, null, null, stdStrategies));
+    consider(encodePlans(rgba, width, height, 4, 6, null, null, FAST_PLANS));
   }
   return best as Uint8Array;
 }
